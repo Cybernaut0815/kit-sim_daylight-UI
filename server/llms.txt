@@ -1,8 +1,9 @@
 # daylight_server
 
-> GPU daylight, solar and view analysis on meshes over HTTP (kit-sim_core: OptiX ray tracing, Radiance-derived Perez
-> sky, validated against Ladybug Tools, Radiance and pvlib). Two tools: daylight (radiation, illuminance, sun hours)
-> and views (what each element sees). Several users share one GPU through a job queue.
+> GPU daylight, solar and view analysis on meshes over HTTP (kit-sim_core: ray tracing on OptiX, or on plain CUDA
+> where OptiX does not run, as in containers on WSL2: /health and each result's manifest name the backend;
+> Radiance-derived Perez sky, validated against Ladybug Tools, Radiance and pvlib). Two tools: daylight (radiation,
+> illuminance, sun hours) and views (what each element sees). Several users share one GPU through a job queue.
 
 The complete, machine-readable description is the OpenAPI 3.1 document at /openapi.json (human views: /docs, /redoc);
 read it for every parameter, schema, example and error. GET /usage/daylight and /usage/views list every CLI flag a job
@@ -89,4 +90,8 @@ views, edits charts, writes PDF reports (one option, or 2-4 compared) and discus
   within 55 s: "running" or "generating" means call it again.
 - Calls run in the app's browser tab (keep it open) or, with none open, in a hidden instance the server starts (--web
   or --app-url); opening the app picks that session up.
-- Agent routes answer only requests from this machine (403) and are off without --mcp (404).
+- Agent routes answer only requests from this machine (403) and are off without --mcp (404). A server started with
+  DAYLIGHT_MCP_TOKEN in its environment (a container, a remote machine) also takes POST /mcp and GET /reports* from
+  elsewhere with the header Authorization: Bearer <token>: those calls run as a local agent's (in a container: in
+  its hidden instance), model paths are the server's (under its --files-root), and a report's PDF is fetched with
+  getReportPdf.

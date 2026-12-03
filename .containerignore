@@ -1,0 +1,17 @@
+# The images take the server, the core submodule and the built web app (web/dist); the context is 3.6 GB without this.
+.git
+**/.git
+**/node_modules/
+**/build*/
+**/__pycache__/
+**/.venv/
+**/bin/
+**/obj/
+kit-sim_daylight/validate/
+USD_WebViewer/
+test_geometry/
+future_prompts/
+docs/
+web/src/
+web/public/
+web/mock/

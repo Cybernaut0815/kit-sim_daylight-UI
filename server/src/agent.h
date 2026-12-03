@@ -123,15 +123,46 @@ bool local_request(const std::string& peer, const Headers& headers, bool jsonBod
          (site.empty() || site == "none" || site == "same-origin") && (!jsonBody || type == "application/json");
 }
 
+// A remote agent's pass (DAYLIGHT_MCP_TOKEN): the header is "Bearer <token>" with a token that is set; the token's bytes
+// are compared in constant time. A page of another site cannot send the header: it needs a CORS preflight, which this
+// server never grants.
+inline bool bearer(const std::string& header, const std::string& token) {
+  if (token.empty() || header.size() != 7 + token.size() || lower(header.substr(0, 7)) != "bearer ") return false;
+  unsigned char diff = 0;
+  for (size_t i = 0; i < token.size(); ++i) diff |= static_cast<unsigned char>(header[7 + i] ^ token[i]);
+  return diff == 0;
+}
+
 // ---------------------------------------------------------------------------------------------------- GET /files
-// Absolute drive-letter paths only (C:\... or C:/...): no UNC share (\\host\share: opening one sends the user's NTLM
-// credentials), no device path (\\?\, \\.\), no drive-relative C:x, no ':' past the drive (NTFS streams), and no control
-// byte (a %00 would cut the path short of the extension checked below).
-inline bool local_path(const std::string& p) {
+// Windows: absolute drive-letter paths only (C:\... or C:/...): no UNC share (\\host\share: opening one sends the user's
+// NTLM credentials), no device path (\\?\, \\.\), no drive-relative C:x, no ':' past the drive (NTFS streams), and no
+// control byte (a %00 would cut the path short of the extension checked below).
+inline bool drive_path(const std::string& p) {
   if (p.size() < 3 || !std::isalpha(static_cast<unsigned char>(p[0])) || p[1] != ':' || (p[2] != '\\' && p[2] != '/')) return false;
   for (size_t i = 2; i < p.size(); ++i)
     if (p[i] == ':' || static_cast<unsigned char>(p[i]) < 0x20) return false;
   return true;
+}
+// Elsewhere: absolute paths from one '/' (not //host/share, which POSIX leaves to the system), and no control byte.
+inline bool posix_path(const std::string& p) {
+  if (p.size() < 2 || p[0] != '/' || p[1] == '/') return false;
+  for (const unsigned char c : p) if (c < 0x20) return false;
+  return true;
+}
+// An absolute local path as this platform writes it.
+inline bool local_path(const std::string& p) {
+#ifdef _WIN32
+  return drive_path(p);
+#else
+  return posix_path(p);
+#endif
+}
+
+// p is root or lies inside it (both canonical: --files-root confines GET /files).
+template <class Path>
+bool inside(const Path& p, const Path& root) {
+  const Path rel = p.lexically_relative(root);
+  return !rel.empty() && *rel.begin() != "..";
 }
 
 // The Model panel's accept list (web/src/panels/ModelPanel.tsx) plus .epw: the only files GET /files hands out.
@@ -159,11 +190,11 @@ inline std::wstring quote(const std::wstring& a) {
   return o + L"\"";
 }
 
-// file:/// URL of an absolute path (UTF-8, \ or /): every byte outside [A-Za-z0-9/:._~-] percent-encoded, so spaces and
-// non-ASCII user names survive the command line.
+// file:/// URL of an absolute path (UTF-8, \ or /; C:\x or /x): every byte outside [A-Za-z0-9/:._~-] percent-encoded,
+// so spaces and non-ASCII user names survive the command line.
 inline std::string file_url(const std::string& path) {
   static const char kHex[] = "0123456789ABCDEF";
-  std::string u = "file:///";
+  std::string u = !path.empty() && path[0] == '/' ? "file://" : "file:///";
   for (const unsigned char c : path) {
     if (c == '\\') u += '/';
     else if (c < 0x80 && (std::isalnum(c) || std::string("/:._~-").find(static_cast<char>(c)) != std::string::npos)) u += static_cast<char>(c);

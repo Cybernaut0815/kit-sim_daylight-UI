@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "daylight_server",
-    "version": "2.0.0",
+    "version": "2.1.0",
     "summary": "GPU daylight, solar and view analysis on meshes, over HTTP.",
     "description": "Runs both tools of [kit-sim_core](https://github.com/Cybernaut0815/kit-sim_core) on uploaded meshes for several users at once: `daylight` (radiation, illuminance and sun hours over a year, a period or an instant; OptiX ray tracing, Perez sky, validated against Ladybug Tools, Radiance and pvlib) and `views` (what each element sees: sky, ground, obstruction and target shares, distances, isovists). One GPU worker runs queued jobs in turn; uploads, validation, cached answers and polls never wait for it.\n\n## Workflow\n\n1. **Upload each mesh once**: `PUT /mesh/{id}` with a `.dmesh` image under an id you choose (content ids make equal meshes upload nothing; `POST /meshes/missing` says which to send).\n2. **Submit**: `POST /jobs` (multipart, `RunRequest`): receiving meshes in `sensors`, shading-only ones in `context`, the tool's CLI flags in `args` (`GET /usage/{tool}` lists them), weather as `epw`, `epw_url` or `--clear-sky` (views takes none). A `404 {missing}` lists the ids to upload before submitting again.\n3. **Wait**: `GET /jobs/{id}?wait=25` (long poll) while `state` is `queued` or `running`.\n4. **Read** when `done`: `getJobValues` streams the values (float32, column-major), `inline=1` adds them as `values_b64`. Rows follow `meshes[]` (`first`, `count`): one per face, or per point with `--on vertices`.\n5. **Cancel** with `DELETE /jobs/{id}` when the result is no longer needed.\n\n`POST /run` does steps 2 to 4 in one blocking call.\n\n## Example\n\n```sh\ncurl -T box.dmesh \"http://localhost:8080/mesh/3f1c0b9e-0d59-4a8e-9a43-1b7a6a0c2e11?name=roof\"\ncurl -F sensors=3f1c0b9e-0d59-4a8e-9a43-1b7a6a0c2e11 -F args=--lat -F args=52.52 -F args=--lon -F args=13.41 -F args=--tz -F args=1 \\\n     -F args=--quantity -F args=radiation,sunhours -F args=--clear-sky http://localhost:8080/jobs\ncurl \"http://localhost:8080/jobs/<id from the answer>?wait=25\"\n```\n\nDecoding `values_b64` (float64 little-endian, row-major): Python `numpy.frombuffer(base64.b64decode(r['values_b64']), '<f8').reshape(-1, len(r['columns']))`, JavaScript `new Float64Array(Uint8Array.from(atob(r.values_b64), c => c.charCodeAt(0)).buffer)`.\n\n## Units\n\n`.dmesh` coordinates are metres, Z up, right-handed winding (the normal points to the front side). Daylight: `radiation`, `direct`, `diffuse` kWh/m² over the period, `irradiance` W/m² mean, `illuminance` lux mean, `sunhours` hours. Views: shares 0..1, distances m, `volume` m³. Columns are `<quantity>_<side>` (`radiation_front`). Surfaces are opaque and black unless `--optics`, `--transmission on` and `--bounces` say otherwise.\n\n## Errors and limits\n\nErrors are `text/plain` (`ErrorText`); a usage error is a `400` with the CLI usage appended. Names in `--optics`, `--no-occlude` and `--target` are resolved when the job runs (an `error` job, status 500). `429`: this client has `--client-jobs` (default 2) jobs queued or running (the `X-Client-Id` header names a client, else its network address); `503`: the queue holds `--max-queue` (default 32). Both carry `Retry-After`. Finished jobs are kept 15 minutes. No authentication: job ids are random UUIDs only their submitter knows.\n\n## Web app and agents\n\n`/sets` stores the web app's analysis sets and combined views for every client. With `--mcp`, agents on this machine drive the app over MCP (`mcpMessage`, tag `agents`); the other `agents` routes serve the app.",
     "license": { "name": "Apache-2.0 AND LicenseRef-Commons-Clause-1.0", "url": "https://github.com/Cybernaut0815/kit-sim_core/blob/main/LICENSE" }
@@ -15,7 +15,7 @@
     { "name": "run", "description": "The one-call blocking variant." },
     { "name": "weather", "description": "Weather files through the server's download cache." },
     { "name": "sets", "description": "The web app's saved analysis sets (roles, settings, result choices) and combined views, shared by every client of this server: no `--mcp` needed, no local-only gate." },
-    { "name": "agents", "description": "MCP for agents on this machine (`--mcp`): `mcpMessage` is their endpoint; the other routes serve the web app (the tool-call relay, model files by path, reports and their PDFs, the hidden instance's session). Without `--mcp` each answers `404`; a request from another machine gets `403`." },
+    { "name": "agents", "description": "MCP for agents on this machine (`--mcp`): `mcpMessage` is their endpoint; the other routes serve the web app (the tool-call relay, model files by path, reports and their PDFs, the hidden instance's session). Without `--mcp` each answers `404`; a request from another machine gets `403`, unless the server has a token (environment `DAYLIGHT_MCP_TOKEN`) and the request carries it (`Authorization: Bearer <token>`): then `mcpMessage`, `listReports` and `getReportPdf` answer agents anywhere, whose tool calls go to a hidden instance of the app that the server starts itself (the container image `app`). The relay, `/files` and `/session` stay this machine's." },
     { "name": "meta", "description": "Health, the tools' flags and this documentation." }
   ],
   "paths": {
@@ -228,7 +228,7 @@
         "summary": "Health and load",
         "description": "Liveness, the GPU, and how busy the queue is.",
         "responses": {
-          "200": { "description": "Up.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" }, "example": { "status": "ok", "gpu": "NVIDIA GeForce RTX 2060", "queued": 0, "running": false, "jobs_retained": 3, "agents": false } } } }
+          "200": { "description": "Up.", "content": { "application/json": { "schema": { "$ref": "#/components/schemas/Health" }, "example": { "status": "ok", "gpu": "NVIDIA GeForce RTX 2060", "backend": "optix", "queued": 0, "running": false, "jobs_retained": 3, "agents": false } } } }
         }
       }
     },
@@ -284,6 +284,7 @@
       "post": {
         "tags": ["agents"],
         "operationId": "mcpMessage",
+        "security": [{}, { "agentToken": [] }],
         "summary": "MCP endpoint for agents",
         "description": "The web app's MCP server for agents on this machine (Claude Code, Claude Desktop). It answers the handshake and `tools/list` itself and relays each `tools/call` to the app open in a browser tab (`bridgeNext`), which carries it out live. With no tab open it starts the app hidden in headless Chrome (`--web` or `--app-url`); an app tab opened later picks that session up.\n\n## Protocol\n\nMCP Streamable HTTP, revisions 2025-11-25, 2025-06-18 and 2025-03-26 (the ones with `initialize`). One JSON-RPC message per POST, answered as `application/json`: no SSE (`mcpGet` answers 405), no `Mcp-Session-Id`, no batches, prompts or resources.\n\n| message | answer |\n|---|---|\n| `initialize` | `protocolVersion` (the one asked for when supported, else `2025-11-25`), `capabilities: {tools: {}}`, `serverInfo`, `instructions` |\n| `ping` | `{}` |\n| `tools/list` | every tool, one page |\n| `tools/call` | the app's `CallToolResult` |\n| a notification (no `id`) | `202`; `notifications/cancelled` cancels the call |\n| anything else | error `-32601` |\n\nJSON-RPC errors come with HTTP 200 and echo the request's `id` (`-32602`: an unknown tool). **Every call answers within 55 s** (Claude Desktop ends tool calls at about 60 s): a long step (a run, a big model, a PDF) goes on in the app and the reply says `running` or `generating`, so call again. No app tab, or no answer within 55 s, is an `isError` result that says what to do.\n\n## Connect\n\nStart `daylight_server --web ..\\web\\dist --mcp`, then:\n\n- **Claude Code**: `claude mcp add --transport http daylight http://127.0.0.1:8080/mcp` (if it does not connect, start it with `MCP_PROTOCOL_NEGOTIATION=legacy`).\n- **Claude Desktop** (stdio only): merge the entry below into `%APPDATA%\\Claude\\claude_desktop_config.json` with absolute paths (`where node`) and restart it. `server/mcp-stdio.mjs` (Node 18+, no packages) relays to `http://127.0.0.1:8080/mcp`; a URL after the script picks another address.\n\n```json\n{ \"mcpServers\": { \"daylight\": { \"command\": \"C:\\\\Program Files\\\\nodejs\\\\node.exe\", \"args\": [\"F:\\\\Github\\\\kit-sim_daylight_frontend\\\\server\\\\mcp-stdio.mjs\"] } } }\n```\n\n## Tools\n\nModels by letter A-D, parts by USD prim path, times in local standard time; `tools/list` has each tool's schema, `guide` the workflows.\n\n- **State and knowledge:** `app_state` (first), `guide`, `site_info`\n- **Models:** `open_model`, `remove_model`, `model_tree`, `set_roles`, `set_visibility`, `set_geometry`, `get_materials`, `edit_material`, `update_settings`\n- **Runs and results:** `run`, `results`, `find_critical`, `download_result`\n- **Views:** `set_display`, `set_camera`, `save_view`, `screenshot`\n- **Reports:** `get_report`, `save_report`, `delete_report`, `generate_report`\n- **Sets and combined views:** `save_set`, `open_set`, `copy_set`, `rename_set`, `run_set`, `delete_set`, `save_combined` (`results` quotes a set's kept results and a combined view; `rename_set` and `delete_set` take either kind)",
         "parameters": [
@@ -370,7 +371,7 @@
         "tags": ["agents"],
         "operationId": "readLocalPath",
         "summary": "Read a model file or folder on this machine (app tab)",
-        "description": "How the app opens a model by path (`open_model`): a file's bytes, or a folder's model files listed recursively for the tab to fetch. Absolute drive-letter paths only (no network share or device path) and only model, texture and weather files (`.usd .usda .usdc .usdz .glb .gltf .obj .mtl .bin .png .jpg .jpeg .webp .exr .hdr .epw`), each checked as the file it opens (a symlink's target, a short name's long name) and at most `--max-mb`. A listing skips other files, dot names, `__MACOSX` and links, and holds at most 2000 files and `--max-mb` in all.",
+        "description": "How the app opens a model by path (`open_model`): a file's bytes, or a folder's model files listed recursively for the tab to fetch. Absolute paths only, as the server's system writes them (`C:\\models\\house.usdz`; on Linux `/data/house.usdz`; no network share or device path), inside `--files-root` when the server has one (the container images: `/data`), and only model, texture and weather files (`.usd .usda .usdc .usdz .glb .gltf .obj .mtl .bin .png .jpg .jpeg .webp .exr .hdr .epw`), each checked as the file it opens (a symlink's target, a short name's long name) and at most `--max-mb`. A listing skips other files, dot names, `__MACOSX` and links, and holds at most 2000 files and `--max-mb` in all.",
         "parameters": [
           { "name": "path", "in": "query", "required": true, "description": "Absolute path of a file or folder, URL-encoded.", "schema": { "type": "string" }, "example": "C:\\models\\house" }
         ],
@@ -380,14 +381,16 @@
             "application/json": { "schema": { "type": "object", "required": ["path", "files"], "properties": { "path": { "type": "string", "description": "The folder." }, "files": { "type": "array", "items": { "type": "object", "required": ["path", "bytes"], "properties": { "path": { "type": "string" }, "bytes": { "type": "integer" } } } } } }, "example": { "path": "C:\\models\\house", "files": [{ "path": "house.usda", "bytes": 48213 }, { "path": "textures/wall.png", "bytes": 5678 }] } }
           } },
           "400": { "description": "Not an absolute local path, not a model, texture or weather file, or over the limits.", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" }, "examples": {
-            "path": { "value": "error: path must be an absolute local path such as C:\\models\\house.usdz (no network or device paths)\n" },
+            "path": { "value": "error: path must be an absolute local path such as C:\\models\\house.usdz or /data/house.usdz (no network or device paths)\n" },
             "type": { "value": "error: not a model, texture or weather file (.usd .usda .usdc .usdz .glb .gltf .obj .mtl .bin .png .jpg .jpeg .webp .exr .hdr .epw)\n" },
             "size": { "value": "error: C:\\models holds over 2000 model files or 2048 MB: open a subfolder or single files\n" }
           } } } },
           "404": { "description": "No such file or folder, or agent routes are off.", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" }, "examples": {
             "path": { "value": "error: no such file or folder: C:\\models\\house.usdz\n" }
           } } } },
-          "403": { "$ref": "#/components/responses/Forbidden" }
+          "403": { "description": "Not from this machine (`Forbidden`), or the path lies outside `--files-root`.", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" }, "examples": {
+            "root": { "value": "error: this server opens files under /data only (--files-root)\n" }
+          } } } }
         }
       }
     },
@@ -395,6 +398,7 @@
       "get": {
         "tags": ["agents"],
         "operationId": "listReports",
+        "security": [{}, { "agentToken": [] }],
         "summary": "List the stored reports (app)",
         "description": "The reports stored with `saveReport`, each spec as a JSON string (parsed one by one, so a damaged file cannot break the list) and whether a PDF exists, from `<cache>/reports/<id>/`: `report.json`, `index.html` (the page last printed) and `report.pdf`. Agents use the report tools.",
         "responses": {
@@ -457,6 +461,7 @@
       "get": {
         "tags": ["agents"],
         "operationId": "getReportPdf",
+        "security": [{}, { "agentToken": [] }],
         "summary": "Open a report's PDF",
         "description": "The PDF last printed by `printReport` (its `url` points here), inline so the browser shows it, never cached. Like every route of this tag it answers only on this machine.",
         "responses": {
@@ -506,6 +511,9 @@
     }
   },
   "components": {
+    "securitySchemes": {
+      "agentToken": { "type": "http", "scheme": "bearer", "description": "The server's `DAYLIGHT_MCP_TOKEN` (an environment variable, never a flag): lets agents on other machines call `mcpMessage` and read the reports. Without the variable no remote request passes. Use TLS (a reverse proxy in front) wherever the network is not yours: the token and the models travel in the clear otherwise." }
+    },
     "parameters": {
       "MeshId": { "name": "id", "in": "path", "required": true, "description": "Mesh id chosen by the client, 1 to 64 of `[A-Za-z0-9-]`: a UUID, or a content id as the bindings make it (the SHA-256 hex of the bytes; with `?name=`, sha256(hex + \"\\0name\\0\" + name)), shared by every client that sends the same mesh.", "schema": { "type": "string", "pattern": "^[A-Za-z0-9-]{1,64}$" }, "example": "3f1c0b9e-0d59-4a8e-9a43-1b7a6a0c2e11" },
       "Inline": { "name": "inline", "in": "query", "required": false, "description": "`1`: a `done` job also carries its values inline as `values_b64` (up to 4,194,304 values).", "schema": { "type": "integer", "enum": [0, 1] }, "example": 1 },
@@ -537,7 +545,7 @@
       "QueueFull": { "description": "The queue is full.", "headers": { "Retry-After": { "schema": { "type": "integer" } } }, "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" } } } },
       "DownloadFailed": { "description": "The weather resource could not be downloaded.", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" }, "example": "error: download failed (curl exit 22): https://energyplus-weather.s3.amazonaws.com/...\n" } } },
       "NoSuchJob": { "description": "Unknown id, or finished more than 15 minutes ago.", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" } } } },
-      "Forbidden": { "description": "Agent routes answer only requests from this machine: TCP peer 127.0.0.1 or ::1, `Host` localhost, 127.0.0.1 or [::1] (any port), `Origin` absent or the page's own, `Sec-Fetch-Site` absent, `none` or `same-origin`, no `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header (a proxy), and the JSON bodies of `mcpMessage` and `bridgeResult` sent as `Content-Type: application/json`.", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" }, "example": "error: agent routes answer only on this machine (Host localhost, 127.0.0.1 or [::1]; same origin; no proxy; JSON bodies as Content-Type: application/json)\n" } } },
+      "Forbidden": { "description": "Agent routes answer only requests from this machine: TCP peer 127.0.0.1 or ::1, `Host` localhost, 127.0.0.1 or [::1] (any port), `Origin` absent or the page's own, `Sec-Fetch-Site` absent, `none` or `same-origin`, no `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header (a proxy), and the JSON bodies of `mcpMessage` and `bridgeResult` sent as `Content-Type: application/json`. With `DAYLIGHT_MCP_TOKEN` set on the server, `mcpMessage`, `listReports` and `getReportPdf` also answer any request that carries `Authorization: Bearer <token>`.", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" }, "example": "error: agent routes answer only on this machine (Host localhost, 127.0.0.1 or [::1]; same origin; no proxy; JSON bodies as Content-Type: application/json), or to POST /mcp and GET /reports with the server's DAYLIGHT_MCP_TOKEN as Authorization: Bearer <token>\n" } } },
       "NotEnabled": { "description": "The server runs without `--mcp`, so every agent route is off.", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" }, "example": "error: agent routes are off (start daylight_server with --mcp)\n" } } },
       "NotObject": { "description": "The body is not one JSON object.", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" }, "example": "error: the body is one JSON object (the set)\n" } } },
       "NotStored": { "description": "The file could not be written or removed (disk full, no access, held open).", "content": { "text/plain": { "schema": { "$ref": "#/components/schemas/ErrorText" }, "example": "error: cannot store C:\\Users\\jane\\AppData\\Local\\daylight_server\\sets\\facade-sun-k3f9.json\n" } } }
@@ -597,7 +605,7 @@
           "rows": { "type": "integer", "description": "Result rows: `sum(meshes.count)`." },
           "cols": { "type": "integer", "description": "Result columns: `columns.length`." },
           "timing": { "type": "object", "description": "Where `run_s` went, in ms: host prep (triangles, sensors), sky (sun, sky model, weights), build (upload + acceleration structure), reduce (sums, downloads included), and the GPU's own trace and bounce time; `totalMs` = run_s.", "properties": { "prepMs": { "type": "number" }, "skyMs": { "type": "number" }, "buildMs": { "type": "number" }, "traceMs": { "type": "number" }, "reduceMs": { "type": "number" }, "bounceMs": { "type": "number" }, "totalMs": { "type": "number" } } },
-          "gpu": { "type": "object", "description": "What the GPU did in this run: sensor x direction slots traced (hemisphere-culled ones included), kernel launches, acceleration-structure bytes.", "properties": { "rays": { "type": "integer" }, "launches": { "type": "integer" }, "gasBytes": { "type": "integer" } } },
+          "gpu": { "type": "object", "description": "What the GPU did in this run: sensor x direction slots traced (hemisphere-culled ones included), kernel launches, acceleration-structure bytes, and the ray tracing backend (as `Health.backend`).", "properties": { "rays": { "type": "integer" }, "launches": { "type": "integer" }, "gasBytes": { "type": "integer" }, "backend": { "type": "string" } } },
           "values": { "type": "object", "description": "Where the values are (`getJobValues`): float32 little-endian, column-major.", "properties": { "url": { "type": "string" }, "dtype": { "type": "string", "const": "<f4" }, "order": { "type": "string", "const": "column-major" }, "shape": { "type": "array", "items": { "type": "integer" }, "description": "[cols, rows]" }, "bytes": { "type": "integer" } } },
           "run_s": { "type": "number", "description": "Seconds the GPU worker spent on this run." },
           "total_s": { "type": "number", "description": "Seconds from submission to the result (queue wait included)." },
@@ -643,7 +651,8 @@
           "queued": { "type": "integer" },
           "running": { "type": "boolean" },
           "jobs_retained": { "type": "integer", "description": "Jobs in memory, finished ones included." },
-          "agents": { "type": "boolean", "description": "Whether this request may use the agent routes (`--mcp`, and it comes from this machine): the web app starts its side of them only then." }
+          "backend": { "type": "string", "description": "The core's ray tracing backend: `pending` until the first job has started the GPU, then `optix`, or `cuda (OptiX: <why not>)` where OptiX is not built in or does not start (a container on WSL2, a driver without its OptiX library), or `error: <why>` when the GPU did not start. The server's environment `DAYLIGHT_BACKEND=auto|optix|cuda` chooses (`auto` by default)." },
+          "agents": { "type": "boolean", "description": "Whether this request may use the agent routes (`--mcp`, and it comes from this machine): the web app starts its side of them only then. `false` for a remote agent with the token, which needs no app tab." }
         }
       },
       "JsonRpcRequest": {

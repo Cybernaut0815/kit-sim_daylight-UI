@@ -12,13 +12,23 @@
         "CUDAToolkit_ROOT": "C:/Program Files/NVIDIA GPU Computing Toolkit/CUDA/v12.6",
         "DAYLIGHT_USD": "OFF"
       }
+    },
+    {
+      "name": "linux",
+      "displayName": "Linux: Ninja Multi-Config, gcc + CUDA 12.x (OptiX when OptiX_INSTALL_DIR has its headers)",
+      "generator": "Ninja Multi-Config",
+      "binaryDir": "${sourceDir}/build",
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" },
+      "cacheVariables": { "DAYLIGHT_USD": "OFF", "CMAKE_CUDA_COMPILER": "nvcc" }
     }
   ],
   "buildPresets": [
     { "name": "release", "configurePreset": "vs2022", "configuration": "RelWithDebInfo" },
-    { "name": "debug", "configurePreset": "vs2022", "configuration": "Debug" }
+    { "name": "debug", "configurePreset": "vs2022", "configuration": "Debug" },
+    { "name": "linux-release", "configurePreset": "linux", "configuration": "RelWithDebInfo" }
   ],
   "testPresets": [
-    { "name": "release", "configurePreset": "vs2022", "configuration": "RelWithDebInfo", "output": { "outputOnFailure": true } }
+    { "name": "release", "configurePreset": "vs2022", "configuration": "RelWithDebInfo", "output": { "outputOnFailure": true } },
+    { "name": "linux-release", "configurePreset": "linux", "configuration": "RelWithDebInfo", "output": { "outputOnFailure": true } }
   ]
 }
