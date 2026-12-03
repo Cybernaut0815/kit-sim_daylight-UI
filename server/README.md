@@ -184,7 +184,8 @@ build\RelWithDebInfo\daylight_server.exe --web ..\web\dist --mcp
   fixture [test/building.usda](test/building.usda) through the tools to two PDF reports, and `mcp-stdio.mjs`.
 - **Linux smoke test:** `bash test/linux-smoke.sh build/RelWithDebInfo/daylight_server` needs no GPU and no browser: the
   token gate from a second address of the machine, `--files-root`, and the browser layer against a fake browser (the
-  hidden instance in its watched process group, ended with the server even on `kill -9`; the PDF print; `SIGTERM`).
+  hidden instance in its watched process group, ended with the server even on `kill -9`; a stale profile lock; the
+  browser's messages in `<cache>/agent-profile.log`; the PDF print; `SIGTERM`).
 - **Large-model bench:** `node test\bench.mjs --selftest`; `--mode server` (the client lib on a server of its own) and
   `--mode browser` (Chrome or Playwright's Firefox through these tools) time the core's `validate/big.py` models and cases
   into `<root>\results.jsonl`; usage at the top of [test/bench.mjs](test/bench.mjs).
@@ -201,8 +202,7 @@ same arguments, with `--gpus all` in place of `--device nvidia.com/gpu=all`):
 
 ```
 podman run --rm --device nvidia.com/gpu=all -p 8080:8080 -v kit-sim-data:/data kit-sim-api
-podman run --rm --init --device nvidia.com/gpu=all -p 8080:8080 -v kit-sim-data:/data -v ./models:/data/models:ro \
-    -e DAYLIGHT_MCP_TOKEN=<a long random string> kit-sim-app
+podman run --rm --init --device nvidia.com/gpu=all -p 8080:8080 -v kit-sim-data:/data -v ./models:/data/models:ro -e DAYLIGHT_MCP_TOKEN=<a long random string> kit-sim-app
 ```
 
 - **GPU.** The images run on the core's CUDA ray tracing backend wherever CUDA reaches the container: Podman or Docker
@@ -215,6 +215,9 @@ podman run --rm --init --device nvidia.com/gpu=all -p 8080:8080 -v kit-sim-data:
   every driver update).
 - **Data.** `/data` (a volume) holds the cache: weather files, analysis sets, reports and the browser profiles. The
   `app` image starts with `--files-root /data`, so `open_model` reads models mounted under `/data` and nothing else.
+  Keep `/data` a named volume (Chrome's profiles need a Linux file system) and mount model folders below it. The
+  hidden Chrome's own messages are in `/data/agent-profile.log`, a print's in `/data/pdf-profile.log`: the place to
+  look when a tool call says the hidden instance did not poll (`podman exec <container> cat /data/agent-profile.log`).
 - **`app`: the web build comes from the host.** `web/dist` is copied in as it is, because building it needs the viewer
   submodule's core and the kit-ui package, which the host has. Without `web/dist` the `app` target stops at its `COPY`;
   `api` needs neither Node nor the submodule `USD_WebViewer`.

@@ -51,7 +51,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends unzip fonts-lib
     && curl -fsSLo /tmp/chrome.zip "https://storage.googleapis.com/chrome-for-testing-public/${CHROME}/linux64/chrome-linux64.zip" \
     && echo "${CHROME_SHA256}  /tmp/chrome.zip" | sha256sum -c - \
     && unzip -q /tmp/chrome.zip -d /opt && mv /opt/chrome-linux64 /opt/chrome && rm /tmp/chrome.zip \
-    && while read -r dep; do apt-get satisfy -y --no-install-recommends "$dep"; done < /opt/chrome/deb.deps \
+    && apt-get satisfy -y --no-install-recommends "$(paste -sd, /opt/chrome/deb.deps)" \
     && rm -rf /var/lib/apt/lists/*
 # Chrome's own sandbox needs user namespaces, which the default seccomp profile of a container blocks. The browser
 # opens this server's app and its report pages, nothing else.

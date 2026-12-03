@@ -12,6 +12,7 @@ cat > $D/fake.sh <<'EOF'
 # a fake browser: logs its arguments; prints a PDF when asked; else stays, with a child, like Chrome and its helpers
 D=$(dirname "$0")
 echo "$$ $*" >> $D/fake.log
+echo "fake browser message" >&2
 for a in "$@"; do
   case "$a" in --print-to-pdf=*) printf '%%PDF-1.4\n%%%%EOF\n' > "${a#--print-to-pdf=}"; exit 0;; esac
 done
@@ -51,6 +52,8 @@ if [ -z "$IP" ]; then echo "SKIP remote checks: no non-loopback address"; else
   ok "remote mcp, wrong token" $(code -X POST -H "$J" -H "Authorization: Bearer ${TOK}x" -d "$INIT" $R/mcp) 403
   ok "remote mcp, token of another length" $(code -X POST -H "$J" -H "Authorization: Bearer tok" -d "$INIT" $R/mcp) 403
   ok "remote mcp, token" $(code -X POST -H "$J" -H "Authorization: Bearer $TOK" -d "$INIT" $R/mcp) 200
+  ok "remote mcp GET, token (no event stream)" $(code -H "Authorization: Bearer $TOK" $R/mcp) 405
+  ok "remote mcp GET, no token" $(code $R/mcp) 403
   ok "remote reports, token" $(code -H "Authorization: Bearer $TOK" $R/reports) 200
   ok "remote reports, no token" $(code $R/reports) 403
   ok "remote bridge, token" $(code -H "Authorization: Bearer $TOK" "$R/bridge/next?tab=x") 403
@@ -61,6 +64,8 @@ if [ -z "$IP" ]; then echo "SKIP remote checks: no non-loopback address"; else
 fi
 
 # the hidden instance: a tools/call with no tab open starts the browser (5 s grace first), which never polls
+# a lock as a browser killed in another container leaves it (Chrome: a link named host-pid)
+mkdir -p $D/cache/agent-profile; ln -s otherhost-123 $D/cache/agent-profile/SingletonLock
 CALL='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"app_state","arguments":{}}}'
 curl -s --max-time 60 -X POST -H "$J" -d "$CALL" $L/mcp > $D/call.json &
 CURL=$!
@@ -69,6 +74,8 @@ sleep 0.3
 read FAKE CHILD < $D/fake.pids
 echo "fake browser args: $(tail -1 $D/fake.log | cut -c1-300)"
 ok "hidden instance runs" "$(kill -0 $FAKE 2>/dev/null && kill -0 $CHILD 2>/dev/null && echo yes)" yes
+ok "stale profile lock removed" "$([ -L $D/cache/agent-profile/SingletonLock ] && echo left || echo gone)" gone
+ok "browser messages kept" "$(cat $D/cache/agent-profile.log 2>/dev/null)" "fake browser message"
 WATCHER=$(ps -o ppid= -p $FAKE | tr -d ' ')
 ok "watcher is the server's child" "$(ps -o ppid= -p $WATCHER | tr -d ' ')" $SERVER
 ok "browser in the watcher's process group" "$(ps -o pgid= -p $FAKE | tr -d ' ') $(ps -o pgid= -p $CHILD | tr -d ' ')" "$WATCHER $WATCHER"

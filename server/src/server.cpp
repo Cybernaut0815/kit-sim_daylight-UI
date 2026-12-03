@@ -785,13 +785,24 @@ Proc spawn(const fs::path& exe, std::vector<std::string> args, std::string& err)
   std::vector<char*> argv;
   for (std::string& a : args) argv.push_back(a.data());
   argv.push_back(nullptr);
+  // The profile is ours alone (one hidden instance, one print at a time), so a lock in it is stale: one left by a killed
+  // browser names its host, and in a new container (a new host name) Chrome would refuse the profile for good.
+  // The browser's own messages go beside the profile (<profile>.log), the one trace of a browser that does not start.
+  // ponytail: the last start's messages, whole; cap the file if a browser ever fills the disk with them
+  std::string log = "/dev/null";
+  for (const std::string& a : args)
+    if (a.rfind("--user-data-dir=", 0) == 0) {
+      log = a.substr(16) + ".log";
+      std::error_code ec;
+      for (const char* f : {"SingletonLock", "SingletonCookie", "SingletonSocket"}) fs::remove(fs::path(a.substr(16)) / f, ec);
+    }
   const pid_t server = getpid(), watcher = fork();
   if (watcher < 0) { err = "cannot start " + exe.string() + " (fork: error " + std::to_string(errno) + ")"; return 0; }
   if (watcher == 0) {   // async-signal-safe calls only from here on: the other threads' locks did not come along
     setpgid(0, 0);
     if (close_range(3, ~0U, 0) != 0) for (int fd = 3; fd < 1024; ++fd) close(fd);   // a kernel before 5.9
-    const int null = open("/dev/null", O_RDWR);
-    dup2(null, 0); dup2(null, 1); dup2(null, 2);
+    const int null = open("/dev/null", O_RDWR), out = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dup2(null, 0); dup2(null, 1); dup2(out < 0 ? null : out, 2);
     const pid_t browser = fork();
     if (browser == 0) { execv(argv[0], argv.data()); _exit(127); }   // 127: exe cannot be run
     int st = 0;
@@ -1036,7 +1047,8 @@ int main(int argc, char** argv) {
   svr.set_pre_routing_handler([&](const httplib::Request& req, httplib::Response& res) {
     const auto under = [&](std::string_view p) { return req.path.compare(0, p.size(), p) == 0 && (req.path.size() == p.size() || req.path[p.size()] == '/'); };
     if (!under("/mcp") && !under("/bridge") && !under("/files") && !under("/reports") && !under("/session")) return httplib::Server::HandlerResponse::Unhandled;
-    const bool remote = ((req.method == "POST" && under("/mcp")) || (req.method == "GET" && under("/reports"))) &&
+    // GET /mcp too: an MCP client asks for an event stream first and takes the route's 405 as "none", a 403 as a failure
+    const bool remote = (((req.method == "POST" || req.method == "GET") && under("/mcp")) || (req.method == "GET" && under("/reports"))) &&
                         bearer(req.get_header_value("Authorization"), S.token);
     if (!mcp) text(res, 404, "error: agent routes are off (start daylight_server with --mcp)\n");
     else if (!remote && !local_request(req.remote_addr, req.headers, req.method == "POST" && (under("/mcp") || under("/bridge"))))
