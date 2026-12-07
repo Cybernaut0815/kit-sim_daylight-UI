@@ -93,14 +93,31 @@ precise: Transmission on, 2 reflections, 4096 samples.
 
 ## Start
 
-The app is two parts: `daylight_server.exe` (C++, runs the simulations on the GPU) and the web app (`web/`), which the
-server also serves. Build both once, then start the server and open the page.
+The app is two parts: the server `daylight_server` (C++, runs the simulations on the GPU) and the web app (`web/`),
+which the server also serves. There are two ways to run it:
+
+| | rays traced by | needs on the machine |
+|---|---|---|
+| [built on Windows](#on-windows-optix) | OptiX, on the GPU's RT cores: the faster one for most work | Visual Studio 2022, CUDA 12.6, the OptiX 9 SDK headers, Node.js |
+| [in a container](#in-a-container-cuda) (Podman or Docker; on Windows through WSL2) | the core's CUDA backend | Podman with NVIDIA's Container Toolkit, Node.js; no Visual Studio, CUDA or OptiX SDK |
+
+It is the same server either way. The core holds two ray tracing backends and picks one when the first run starts:
+OptiX where the driver has it, else plain CUDA. NVIDIA's driver for WSL2 has no OptiX, so a container on Windows
+always runs on CUDA. Both give the same results up to rays that graze an edge and the last bits of sums. On an
+RTX 2060 the CUDA backend takes 0.75 to 0.9 times OptiX's trace time for sun and sky among many occluders, 1.8 to 3
+times for a city's facades and inside rooms, and 4 to 5.6 times for a single day on a large building model, the view
+analysis and reflected light ([the core's measurements](kit-sim_daylight/docs/performance.md#the-cuda-backend)).
+
+`GET /health` names the backend in use: `"backend": "optix"` or `"cuda (OptiX: <why not>)"`, `pending` before the
+first run, and `"error: <why>"` when the GPU did not start. The environment variable `DAYLIGHT_BACKEND` fixes it:
+`cuda`, or `optix` (a run then fails with the reason where OptiX cannot start); unset or `auto` is the choice above.
+
+### On Windows (OptiX)
 
 **You need** Windows 10/11 x64, an NVIDIA GPU of compute capability 7.5 or newer (Turing and later) with driver R570+,
-Visual Studio 2022 (C++ workload), CMake 3.27+, CUDA 12.6, the OptiX 9 SDK headers, Node.js 20+, and GitHub access to
-`Cybernaut0815/kit-UI_template` (the `kit-ui` design system, fetched by `npm install`). Details and why containers on
-WSL2 cannot run it (OptiX is not in NVIDIA's WSL driver; a Linux GPU host is the container path, and the OptiX SDK
-licence restricts hosted / internet use by third parties) are in the core's [README](kit-sim_daylight/README.md#build).
+Visual Studio 2022 (C++ workload), CMake 3.27+, CUDA 12.6, the OptiX 9 SDK headers, Node.js 20.19+ or 22.12+, and
+GitHub access to `Cybernaut0815/kit-UI_template` (the `kit-ui` design system, fetched by `npm install`). Details are
+in the core's [README](kit-sim_daylight/README.md#build).
 
 **1. Get the code** (with both submodules: the core and the USD viewer)
 
@@ -134,9 +151,11 @@ cd ..
 server\build\RelWithDebInfo\daylight_server.exe --web web\dist
 ```
 
-Open **http://localhost:8080** (use `localhost`, not `127.0.0.1` or the machine's name: the 3D view needs a
-cross-origin isolated page, which browsers allow on `localhost` or over HTTPS). The window running the server shows
-its log; Ctrl+C stops it. Useful flags: `--port 8090`, `--mcp` (let Claude Code / Desktop drive the app, see
+Open **http://localhost:8080** (or `http://127.0.0.1:8080`; not the machine's name or its LAN address: the 3D view
+needs a cross-origin isolated page, which browsers allow on the machine itself or over HTTPS). The window running the
+server shows its log; Ctrl+C stops it. After the first run `http://localhost:8080/health` says `"backend": "optix"`;
+to run the CUDA backend here instead, set `$env:DAYLIGHT_BACKEND = 'cuda'` before starting the server. Useful flags:
+`--port 8090`, `--mcp` (let Claude Code / Desktop drive the app, see
 [server/README.md](server/README.md#agents-mcp)); every flag is in [server/README.md](server/README.md#flags).
 
 The app has three tabs in its top bar: **Daylight** and **View analysis**, on the same models, and **Combined**, the
@@ -144,17 +163,75 @@ saved sets' results weighed together. Open a model in the Model
 panel (or try `server\test\building.usda`), select meshes in the prim tree, give them roles, and press *Run*.
 *Info* in the top bar explains the rest.
 
-**After pulling changes**: rebuild what changed (step 2 for `server/` or the `kit-sim_daylight` submodule, step 3 for
-`web/`; `npm run core` again when `USD_WebViewer` moved; run `git submodule update` first), then restart the server.
+**After pulling changes**: run `git submodule update`, rebuild what changed (step 2 for `server/` or the
+`kit-sim_daylight` submodule; step 3 for `web/` or either submodule, since the web app holds the core's TypeScript
+binding and names the core's commit in reports; `npm run core` again when `USD_WebViewer` moved), then restart the
+server.
 
 `npm run core` fetches the USD viewer's wasm core (`usdcore.js`, `usdcore.wasm`, gitignored) from the viewer's GitHub
 Pages into `USD_WebViewer/web/public/core/`, after checking that it was built from the same sources as the pinned viewer
 commit, and records that commit in `web/usdcore.pin`; the build refuses a core fetched for another commit, so run it
 again after every bump of that submodule (a core built yourself can be copied there instead, see `web/scripts/core.mjs`).
 
+### In a container (CUDA)
+
+The image `kit-sim-app` holds the server built for Linux, the built web app and a headless Chrome for agents. The
+commands are Podman's on Windows (PowerShell). Docker was not tried here: it would need `-f Containerfile` on
+`build`, a `.dockerignore` (a copy of `.containerignore`) and `--gpus all` in place of `--device nvidia.com/gpu=all`.
+
+**You need** an NVIDIA GPU as above with its driver on the host, [Podman](https://podman.io) (on Windows: WSL2, and
+CPU virtualisation switched on in the firmware), and for the web app's build git, Node.js 20.19+ or 22.12+ and the
+access to `kit-UI_template`. The image build brings its own compiler, CUDA and OptiX headers.
+
+**1. Once: a Podman machine with the GPU in it** (on a Linux host there is no machine: install the
+[NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)
+on the host itself)
+
+```powershell
+podman machine init
+podman machine start
+podman machine ssh "curl -s -L https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo | sudo tee /etc/yum.repos.d/nvidia-container-toolkit.repo > /dev/null && sudo dnf install -y nvidia-container-toolkit && nvidia-ctk cdi list"
+podman run --rm --device nvidia.com/gpu=all docker.io/nvidia/cuda:12.6.3-base-ubuntu24.04 nvidia-smi -L
+```
+
+The third line installs the toolkit in the machine and must end with `nvidia.com/gpu=all` (if it does not:
+`podman machine ssh "sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml"`, and that again after every NVIDIA
+driver update); the fourth must name your GPU. After every Windows restart: `podman machine start`, then step 4.
+
+**2. Get the code and build the web app** on the host, as in steps 1 and 3 above: the image takes `web\dist` as it
+is. The server is built inside the image, so step 2 above is not needed.
+
+**3. Build the image** (from the repository root; the first build pulls NVIDIA's CUDA images, about 4 GB, and compiles
+for some minutes)
+
+```powershell
+podman build --target app -t kit-sim-app .
+```
+
+**4. Start it and open the app**
+
+```powershell
+podman run -d --rm --init --name kit-app --device nvidia.com/gpu=all -p 8080:8080 -v kit-sim-data:/data kit-sim-app
+podman logs kit-app                     # daylight_server: http://localhost:8080 ... gpu <your GPU> ... web /app/web
+```
+
+Open **http://127.0.0.1:8080** (on Windows not `localhost`, which gets an empty answer from the container).
+`podman stop kit-app` ends it. After the first run `http://127.0.0.1:8080/health` says
+`"backend": "cuda (OptiX: ...)"` with the reason OptiX did not start.
+
+Models are opened in the browser from your own disk, as on Windows. `kit-sim-data` is a named volume: weather files,
+analysis sets and reports stay in it between starts. **After pulling changes**: `git submodule update`, the web app
+again (step 3 above, when `web/` or a submodule moved), `podman stop kit-app`, then steps 3 and 4 here.
+
+More in [server/README.md](server/README.md#containers): the `api` image (the server without the web app), agents
+(for a container every agent needs `DAYLIGHT_MCP_TOKEN`, also one on the same PC, and drives the app in the image's
+hidden Chrome, not your tab; model folders are mounted under `/data/models`), a Linux host whose driver brings OptiX
+into the container, and the licences to check before hosting it for others.
+
 ### Working on the web app
 
-Start the server as in step 4 (it answers the API on port 8080; `--web` is not needed), then in a second window:
+Start the server as in step 4 of [On Windows](#on-windows-optix) (it answers the API on port 8080; `--web` is not
+needed), then in a second window:
 
 ```powershell
 cd web

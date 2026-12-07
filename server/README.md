@@ -1,8 +1,10 @@
 # daylight_server
 
 The core's two tools over HTTP for several users at once: `daylight` (sun and sky) and `views` (what each element
-sees), chosen per job (`tool`). The core (`../kit-sim_daylight`, a git submodule) is linked in-process; OptiX needs the
-RTX box, so the server runs there and browsers and scripts on the LAN talk to it.
+sees), chosen per job (`tool`). The core (`../kit-sim_daylight`, a git submodule) is linked in-process and traces on
+OptiX or, where OptiX is not to be had, in plain CUDA (`DAYLIGHT_BACKEND`, [Flags](#flags)); the server runs on the
+GPU box, and browsers and scripts on the LAN talk to it. Both ways to start it, step by step: the repository's
+[README](../README.md#start).
 
 ```
 cmake --preset vs2022 && cmake --build --preset release && ctest --preset release   # build/RelWithDebInfo/daylight_server.exe
@@ -192,8 +194,9 @@ build\RelWithDebInfo\daylight_server.exe --web ..\web\dist --mcp
 
 ## Containers
 
-[../Containerfile](../Containerfile) builds the server for Linux as one of two images (Podman shown; `docker` takes the
-same arguments, with `--gpus all` in place of `--device nvidia.com/gpu=all`):
+[../Containerfile](../Containerfile) builds the server for Linux as one of two images (Podman shown; Docker was not
+tried: it would need `-f Containerfile` on `build`, a `.dockerignore` like `.containerignore`, and `--gpus all` in
+place of `--device nvidia.com/gpu=all`):
 
 | target | holds | build |
 |---|---|---|
@@ -212,7 +215,9 @@ podman run --rm --init --device nvidia.com/gpu=all -p 8080:8080 -v kit-sim-data:
   Podman: a CDI spec that lists them). `GET /health` says which one runs (`"backend": "optix"` or
   `"cuda (OptiX: <why not>)"`, `pending` before the first job); `-e DAYLIGHT_BACKEND=cuda` or `optix` forces one. The
   host needs the NVIDIA Container Toolkit (Podman: `nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`, again after
-  every driver update).
+  every driver update; toolkit 1.20 in a Podman machine wrote the spec by itself, `nvidia-ctk cdi list` shows it).
+- **From the Windows host** a container under Podman answers on `http://127.0.0.1:8080`, not on `localhost` (which
+  gets an empty answer).
 - **Data.** `/data` (a volume) holds the cache: weather files, analysis sets, reports and the browser profiles. The
   `app` image starts with `--files-root /data`, so `open_model` reads models mounted under `/data` and nothing else.
   Keep `/data` a named volume (Chrome's profiles need a Linux file system) and mount model folders below it. The
