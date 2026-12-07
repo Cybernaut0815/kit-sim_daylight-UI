@@ -4,10 +4,12 @@
 #include "agent.h"
 
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
 
+namespace fs = std::filesystem;
 static int failures = 0;
 #define CHECK(cond) do { if (!(cond)) { std::printf("%s:%d: CHECK(%s)\n", __FILE__, __LINE__, #cond); ++failures; } } while (0)
 
@@ -65,14 +67,33 @@ int main() {
   CHECK(!ok("127.0.0.1", {{"Host", "localhost:8080"}}, true));   // a JSON route without Content-Type
   CHECK(!ok("127.0.0.1", {{"Host", "localhost:8080"}, {"Content-Type", "text/plain"}}, true));
 
+  // ---- a remote agent's token (DAYLIGHT_MCP_TOKEN)
+  CHECK(bearer("Bearer s3cret", "s3cret") && bearer("bearer s3cret", "s3cret"));
+  CHECK(!bearer("Bearer s3cret", "") && !bearer("", "") && !bearer("Bearer ", ""));   // no token set: no pass
+  CHECK(!bearer("Bearer s3cres", "s3cret") && !bearer("Bearer s3cret1", "s3cret") && !bearer("Bearer s3cre", "s3cret"));
+  CHECK(!bearer("s3cret", "s3cret") && !bearer("Basic  s3cret", "s3cret") && !bearer("Bearer  s3cret", "s3cret"));
+
   // ---- GET /files path rule and file types
-  CHECK(local_path("C:\\models\\house.usdz") && local_path("d:/m/x.obj"));
-  CHECK(!local_path("\\\\server\\share\\x.usdz") && !local_path("//server/share/x.usdz"));   // UNC
-  CHECK(!local_path("\\\\?\\C:\\x.usdz") && !local_path("\\\\.\\PhysicalDrive0"));           // device paths
-  CHECK(!local_path("C:x.usd") && !local_path("models\\x.usd") && !local_path("") && !local_path("C:"));
-  CHECK(!local_path("C:\\secret.txt:x.usd"));                                                 // an NTFS stream
-  CHECK(!local_path(std::string("C:\\secret.txt\0.usd", 18)));                                // %00
+  CHECK(drive_path("C:\\models\\house.usdz") && drive_path("d:/m/x.obj"));
+  CHECK(!drive_path("\\\\server\\share\\x.usdz") && !drive_path("//server/share/x.usdz"));   // UNC
+  CHECK(!drive_path("\\\\?\\C:\\x.usdz") && !drive_path("\\\\.\\PhysicalDrive0"));           // device paths
+  CHECK(!drive_path("C:x.usd") && !drive_path("models\\x.usd") && !drive_path("") && !drive_path("C:"));
+  CHECK(!drive_path("C:\\secret.txt:x.usd"));                                                 // an NTFS stream
+  CHECK(!drive_path(std::string("C:\\secret.txt\0.usd", 18)));                                // %00
+  CHECK(posix_path("/data/house.usdz") && posix_path("/data") && posix_path("/data/a b/x:1.obj"));
+  CHECK(!posix_path("//server/share/x.usdz") && !posix_path("data/x.usd") && !posix_path("") && !posix_path("/"));
+  CHECK(!posix_path("C:/m/x.obj") && !posix_path(std::string("/data/secret.txt\0.usd", 20)));
+#ifdef _WIN32
+  CHECK(local_path("C:\\models\\house.usdz") && !local_path("/data/house.usdz") && !local_path("//server/share/x.usdz"));
+#else
+  CHECK(local_path("/data/house.usdz") && !local_path("C:\\models\\house.usdz") && !local_path("//server/share/x.usdz"));
+#endif
   CHECK(served_ext(".usdz") && served_ext(".EPW") && served_ext(".jpeg") && !served_ext(".txt") && !served_ext(""));
+  {   // --files-root: the root itself and what lies inside it
+    const fs::path root = fs::path("data") / "models";
+    CHECK(inside(root, root) && inside(root / "a" / "x.usd", root));
+    CHECK(!inside(fs::path("data"), root) && !inside(fs::path("data") / "models2" / "x.usd", root) && !inside(fs::path("other"), root));
+  }
 
   // ---- command line and file URL for the browser
   CHECK(quote(L"C:\\Program Files\\x\\chrome.exe") == L"\"C:\\Program Files\\x\\chrome.exe\"");
@@ -81,6 +102,7 @@ int main() {
   CHECK(quote(L"") == L"\"\"");
   CHECK(file_url("C:\\Users\\J\xC3\xBCrgen\\a b\\index.html") == "file:///C:/Users/J%C3%BCrgen/a%20b/index.html");
   CHECK(file_url("C:/x/r#1%.html") == "file:///C:/x/r%231%25.html");
+  CHECK(file_url("/data/reports/a b/index.html") == "file:///data/reports/a%20b/index.html");
 
   // ---- printed PDF: pages and fonts (shaped as Chromium writes them)
   const std::string pdf = "%PDF-1.4\n1 0 obj\n<</Type /Pages /Count 2 /Kids [2 0 R 3 0 R]>>\nendobj\n2 0 obj\n<</Type /Page /Parent 1 0 R>>\n"

@@ -18,7 +18,18 @@
 #include "daylight.h"
 #include <httplib.h>
 #include <cuda_runtime.h>
+#ifdef _WIN32
 #include <windows.h>
+#include <process.h>
+#else
+#include <csignal>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/sysinfo.h>
+#include <sys/wait.h>
+#include <unistd.h>
+extern char** environ;
+#endif
 
 #include "agent.h"
 #include "llms_txt.h"
@@ -41,7 +52,6 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <process.h>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -57,6 +67,14 @@ using namespace daylight;
 using Clock = std::chrono::steady_clock;
 
 namespace {
+
+// A process this server started (the browser): its handle on Windows; elsewhere the pid of its watcher, which is also
+// the id of the process group both are in. Proc{} is none.
+#ifdef _WIN32
+using Proc = HANDLE;
+#else
+using Proc = pid_t;
+#endif
 
 // ---------------------------------------------------------------------------------------------------- state
 // An uploaded mesh in the LRU (PUT /mesh/{id}): the parsed mesh, its share of meshCap, and the tick of its last use.
@@ -142,10 +160,16 @@ struct Server {
   std::unordered_map<std::string, Tab> tabs;      // by X-Client-Id
   std::unordered_map<std::string, std::shared_ptr<Call>> calls;   // relayed, not yet answered
   std::string session;                            // PUT /session: the hidden instance's record for the app to pick up (raw JSON)
-  HANDLE hidden = nullptr, job = nullptr;         // the hidden instance's browser process and the job object that ends it
+  Proc hidden{};                                  // the hidden instance's browser process
+#ifdef _WIN32
+  HANDLE job = nullptr;                           // the job object that ends it and its children
+#endif
   Clock::time_point hiddenSeen;                   // its start, then its last poll (kind=headless): a minute without one restarts it
-  std::wstring browser;                           // --browser, else Chrome or Edge from App Paths ("" = none)
+  fs::path browser;                               // --browser, else the one find_browser() finds ("" = none)
   std::string appUrl;                             // what the hidden instance opens: --app-url, else this server's --web app
+  fs::path filesRoot;                             // --files-root (canonical): GET /files serves nothing outside it ("" = any path)
+  std::string token;                              // DAYLIGHT_MCP_TOKEN: remote agents with it may use /mcp and read /reports
+  std::string backend = "pending";                // the core's ray tracing backend, known after the first job (jobsMu)
 
   std::mutex repMu;                               // reports: spec writes, the list, deletes
   std::mutex setMu;                               // analysis sets: writes, the list, deletes
@@ -179,7 +203,11 @@ std::string uuid() {   // random v4 UUID: job ids are unguessable, so users cann
 std::string iso(std::time_t t) {
   if (!t) return "null";
   std::tm tm{};
+#ifdef _WIN32
   gmtime_s(&tm, &t);
+#else
+  gmtime_r(&t, &tm);
+#endif
   char b[32];
   std::strftime(b, sizeof b, "\"%Y-%m-%dT%H:%M:%SZ\"", &tm);
   return b;
@@ -222,15 +250,24 @@ bool allowed(const std::string& url) {
   return false;
 }
 
-// url -> cached file in S.dir (named by the URL hash); downloads on a miss. curl.exe ships with Windows 10 1803+.
-// ponytail: curl.exe through argv (no shell; the URL passed the allowlist); WinHTTP or httplib+OpenSSL if a host lacks curl
+// url -> cached file in S.dir (named by the URL hash); downloads on a miss. curl.exe ships with Windows 10 1803+; the
+// container images install curl.
+// ponytail: curl through argv (no shell; the URL passed the allowlist); WinHTTP or httplib+OpenSSL if a host lacks curl
 bool fetch_cached(Server& S, const std::string& url, fs::path& out, bool& hit, std::string& err) {
   std::lock_guard<std::mutex> lock(S.dl);
   out = S.dir / (hex(fnv1a(url)) + ".bin");
   hit = fs::exists(out);
   if (hit) return true;
   const std::string tmp = out.string() + ".part";
+#ifdef _WIN32
   const intptr_t rc = _spawnlp(_P_WAIT, "curl.exe", "curl.exe", "-fsSL", "--max-time", "120", "-o", tmp.c_str(), url.c_str(), nullptr);
+#else
+  const char* const argv[] = {"curl", "-fsSL", "--max-time", "120", "-o", tmp.c_str(), url.c_str(), nullptr};
+  pid_t pid = 0;
+  int st = 0, rc = 127;   // 127: no curl on the PATH
+  if (posix_spawnp(&pid, "curl", nullptr, nullptr, const_cast<char* const*>(argv), environ) == 0 && waitpid(pid, &st, 0) == pid)
+    rc = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+#endif
   std::error_code ec;
   if (rc != 0) { fs::remove(tmp, ec); err = "download failed (curl exit " + std::to_string(rc) + "): " + url; return false; }
   fs::rename(tmp, out, ec);
@@ -254,12 +291,19 @@ bool write_file(const fs::path& p, const std::string& body) {
   return !f.fail();
 }
 
-// Memory still to be had for a message: free physical RAM and free commit (RAM + page file), in GB.
+// Memory still to be had for a message: free physical RAM and free commit (RAM + page file; elsewhere: swap), in GB.
 std::string memory_now() {
+  char b[96];
+#ifdef _WIN32
   MEMORYSTATUSEX m{sizeof m};
   if (!GlobalMemoryStatusEx(&m)) return "unknown memory free";
-  char b[96];
   std::snprintf(b, sizeof b, "%.1f GB RAM free, %.1f GB commit free", m.ullAvailPhys / 1073741824.0, m.ullAvailPageFile / 1073741824.0);
+#else
+  struct sysinfo m{};
+  if (sysinfo(&m) != 0) return "unknown memory free";
+  std::snprintf(b, sizeof b, "%.1f GB RAM free, %.1f GB swap free", double(m.freeram) * m.mem_unit / 1073741824.0,
+                double(m.freeswap) * m.mem_unit / 1073741824.0);
+#endif
   return b;
 }
 // An error the core or the driver reports as running out of memory (CUDA "out of memory", OptiX *_OUT_OF_MEMORY).
@@ -586,13 +630,14 @@ void worker(Server& S) {
         res->weather = j->weatherCache;
         // where the run's time went (the core's stats): the GPU's share of it is trace + bounce + build
         const RunStats& t = r.stats;
-        char extra[512];
-        std::snprintf(extra, sizeof extra,
+        char head[512];
+        std::snprintf(head, sizeof head,
                       "\"run_s\": %.3f,\n  \"total_s\": %.3f,\n  \"rows\": %zu,\n  \"cols\": %zu,\n"
                       "  \"timing\": {\"prepMs\": %.1f, \"skyMs\": %.1f, \"buildMs\": %.1f, \"traceMs\": %.1f, \"reduceMs\": %.1f, \"bounceMs\": %.1f, \"totalMs\": %.1f},\n"
-                      "  \"gpu\": {\"rays\": %zu, \"launches\": %zu, \"gasBytes\": %zu}",
+                      "  \"gpu\": {\"rays\": %zu, \"launches\": %zu, \"gasBytes\": %zu, \"backend\": ",
                       runS, double(std::time(nullptr) - j->created), res->rows, res->cols, t.prepMs, t.skyMs, t.buildMs, t.traceMs, t.reduceMs,
                       t.bounceMs, runS * 1000, t.rays, t.launches, t.gasBytes);
+        const std::string extra = head + json_str(gpu_backend_name()) + "}";   // the backend's name has no fixed length
         views::Field f;
         if (!j->views) res->manifest = cli::manifest_json(r, extra);
         else if (views::field(mv, vopt, f, err)) res->manifest = views::cli::manifest_json(r, vopt, f);   // its extras: below
@@ -631,6 +676,7 @@ void worker(Server& S) {
     }
     j->ended = std::time(nullptr);
     S.running = nullptr;
+    if (const std::string b = gpu_backend_name(); !b.empty()) S.backend = b;   // /health: known once a run started the GPU
     purge(S);
     S.jobsCv.notify_all();
   }
@@ -656,9 +702,10 @@ std::string target(const Server& S) {
   return best ? best->first : "";
 }
 
+#ifdef _WIN32
 // The browser for the hidden instance (and report PDFs) when --browser names none: the App Paths entry of chrome.exe,
 // then of msedge.exe, per user before per machine; "" when neither is installed.
-std::wstring find_browser() {
+fs::path find_browser() {
   for (const wchar_t* exe : {L"chrome.exe", L"msedge.exe"})
     for (const HKEY root : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
       wchar_t buf[2048];
@@ -673,16 +720,16 @@ std::wstring find_browser() {
   return {};
 }
 
-// Starts exe with each argument quoted (agent.h quote): no console window, no inherited handles (the listening socket
-// stays ours), and inside `job` when given, before it can start children of its own. The process handle, or nullptr.
-HANDLE spawn(const std::wstring& exe, const std::vector<std::wstring>& args, HANDLE job, std::string& err) {
-  std::wstring cmd = quote(exe);
-  for (const auto& a : args) cmd += L" " + quote(a);
+// Starts exe with each argument (UTF-8) quoted (agent.h quote): no console window, no inherited handles (the listening
+// socket stays ours), and inside `job` when given, before it can start children of its own. The process handle, or nullptr.
+Proc spawn(const fs::path& exe, const std::vector<std::string>& args, std::string& err, HANDLE job = nullptr) {
+  std::wstring cmd = quote(exe.wstring());
+  for (const auto& a : args) cmd += L" " + quote(fs::u8path(a).wstring());
   STARTUPINFOW si{};
   si.cb = sizeof si;
   PROCESS_INFORMATION pi{};
   if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi)) {
-    err = "cannot start " + fs::path(exe).u8string() + " (error " + std::to_string(GetLastError()) + ")";
+    err = "cannot start " + exe.u8string() + " (error " + std::to_string(GetLastError()) + ")";
     return nullptr;
   }
   if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
@@ -697,21 +744,117 @@ HANDLE spawn(const std::wstring& exe, const std::vector<std::wstring>& args, HAN
   return pi.hProcess;
 }
 
+// p is still running.
+bool alive(Proc p) { return p && WaitForSingleObject(p, 0) == WAIT_TIMEOUT; }
+
+// Gives p up to ms to end and ends it then: its exit code, -1 when it had to be ended. p is closed.
+// ponytail: TerminateProcess ends the browser process only; its helpers exit when their pipe to it closes (a job
+// object, as for the hidden instance, if strays ever show)
+int finish(Proc p, int ms) {
+  DWORD code = DWORD(-1);
+  if (WaitForSingleObject(p, ms) == WAIT_OBJECT_0) GetExitCodeProcess(p, &code);
+  else { TerminateProcess(p, 1); WaitForSingleObject(p, 5000); }
+  CloseHandle(p);
+  return static_cast<int>(code);
+}
+#else
+// The browser for the hidden instance (and report PDFs) when --browser names none: DAYLIGHT_BROWSER, else the first
+// Chrome or Chromium on the PATH; "" when there is none.
+fs::path find_browser() {
+  if (const char* e = std::getenv("DAYLIGHT_BROWSER"); e && *e) return e;
+  const char* path = std::getenv("PATH");
+  for (const char* name : {"google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"}) {
+    std::istringstream dirs(path ? path : "");
+    for (std::string d; std::getline(dirs, d, ':');)
+      if (!d.empty() && access((d + "/" + name).c_str(), X_OK) == 0) return d + "/" + name;
+  }
+  return {};
+}
+
+// Starts exe (a path) with args in a process group of its own, behind a watcher process: the watcher ends with the
+// browser's exit code, and ends the whole group once this server is gone (even after a crash), as the job object does
+// on Windows. None of the server's files stay open in them (the listening socket stays ours). The watcher's pid, which
+// is the group's id; 0 when it did not start.
+// Three flags for headless Chrome in a container: no use of /dev/shm (64 MB there), software WebGL where no GPU driver
+// is mounted, and no sandbox where DAYLIGHT_BROWSER_NO_SANDBOX=1 says the container cannot give it one (the default
+// seccomp profile blocks the user namespaces it needs; the browser opens only this server's app and its report pages).
+Proc spawn(const fs::path& exe, std::vector<std::string> args, std::string& err) {
+  const char* bare = std::getenv("DAYLIGHT_BROWSER_NO_SANDBOX");
+  args.insert(args.begin(), {exe.string(), "--disable-dev-shm-usage", "--enable-unsafe-swiftshader"});
+  if (bare && std::string(bare) == "1") args.insert(args.begin() + 1, "--no-sandbox");
+  std::vector<char*> argv;
+  for (std::string& a : args) argv.push_back(a.data());
+  argv.push_back(nullptr);
+  // The profile is ours alone (one hidden instance, one print at a time), so a lock in it is stale: one left by a killed
+  // browser names its host, and in a new container (a new host name) Chrome would refuse the profile for good.
+  // The browser's own messages go beside the profile (<profile>.log), the one trace of a browser that does not start.
+  // ponytail: the last start's messages, whole; cap the file if a browser ever fills the disk with them
+  std::string log = "/dev/null";
+  for (const std::string& a : args)
+    if (a.rfind("--user-data-dir=", 0) == 0) {
+      log = a.substr(16) + ".log";
+      std::error_code ec;
+      for (const char* f : {"SingletonLock", "SingletonCookie", "SingletonSocket"}) fs::remove(fs::path(a.substr(16)) / f, ec);
+    }
+  const pid_t server = getpid(), watcher = fork();
+  if (watcher < 0) { err = "cannot start " + exe.string() + " (fork: error " + std::to_string(errno) + ")"; return 0; }
+  if (watcher == 0) {   // async-signal-safe calls only from here on: the other threads' locks did not come along
+    setpgid(0, 0);
+    if (close_range(3, ~0U, 0) != 0) for (int fd = 3; fd < 1024; ++fd) close(fd);   // a kernel before 5.9
+    const int null = open("/dev/null", O_RDWR), out = open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dup2(null, 0); dup2(null, 1); dup2(out < 0 ? null : out, 2);
+    const pid_t browser = fork();
+    if (browser == 0) { execv(argv[0], argv.data()); _exit(127); }   // 127: exe cannot be run
+    int st = 0;
+    while (browser > 0 && waitpid(browser, &st, WNOHANG) == 0) {
+      if (getppid() != server) kill(0, SIGKILL);   // the server is gone: the browser, its helpers and this watcher end
+      usleep(100000);
+    }
+    _exit(browser > 0 && WIFEXITED(st) ? WEXITSTATUS(st) : 126);
+  }
+  setpgid(watcher, watcher);   // here too: a stop right after the start finds the group
+  return watcher;
+}
+
+// p is still running (asked without reaping it: its pid stays its group's id until finish()).
+bool alive(Proc p) {
+  siginfo_t i{};
+  return p && waitid(P_PID, static_cast<id_t>(p), &i, WEXITED | WNOHANG | WNOWAIT) == 0 && i.si_pid == 0;
+}
+
+// Gives p up to ms to end, then ends its group (a browser past its time, or helpers it left behind): its exit code,
+// -1 when it had to be ended.
+int finish(Proc p, int ms) {
+  const auto end = Clock::now() + std::chrono::milliseconds(ms);
+  while (alive(p) && Clock::now() < end) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  const bool late = alive(p);
+  int st = 0;
+  kill(-p, SIGKILL);
+  waitpid(p, &st, 0);
+  return !late && WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+#endif
+
 void stop_hidden(Server& S) {   // caller holds mcpMu
+#ifdef _WIN32
   if (S.job) CloseHandle(S.job);   // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: the browser and its children end here
   if (S.hidden) { WaitForSingleObject(S.hidden, 5000); CloseHandle(S.hidden); }   // gone, so a new one can take its profile
-  S.job = S.hidden = nullptr;
+  S.job = nullptr;
+#else
+  if (S.hidden) finish(S.hidden, 0);   // its process group ends here
+#endif
+  S.hidden = Proc{};
 }
 
 // No app tab is open: start ONE headless browser on the app (#headless makes the page a bridge tab of kind headless),
-// in a job object, so it ends with the server (even a crash) or when the app picks its session up (DELETE /session).
+// in a job object (elsewhere: a watched process group), so it ends with the server (even a crash) or when the app picks
+// its session up (DELETE /session).
 // One that has not polled for a minute (its page crashed, or never reached /bridge/next) is started again. false with
 // the agent's next step when that cannot work. Caller holds mcpMu.
 // ponytail: a minute without a poll counts as wedged, so a page whose main thread blocks that long restarts too (its
 // models lost); raise the minute if that shows
 bool start_hidden(Server& S, std::string& why) {
-  const bool alive = S.hidden && WaitForSingleObject(S.hidden, 0) == WAIT_TIMEOUT;
-  if (alive && Clock::now() - S.hiddenSeen < std::chrono::seconds(60)) return true;   // starting, or polled within the minute
+  if (alive(S.hidden) && Clock::now() - S.hiddenSeen < std::chrono::seconds(60)) return true;   // starting, or polled within the minute
   stop_hidden(S);
   if (S.appUrl.empty()) {
     why = "No daylight app tab is open on this machine: ask the user to open the app and keep its tab open (LAN tabs cannot "
@@ -723,13 +866,18 @@ bool start_hidden(Server& S, std::string& why) {
     why = "No daylight app tab is open and no Chrome or Edge was found for a hidden instance:" + ask + ", or to start daylight_server with --browser PATH.";
     return false;
   }
+  const std::vector<std::string> args{"--headless", "--no-first-run", "--no-default-browser-check",
+                                      "--user-data-dir=" + (S.dir / "agent-profile").u8string(), S.appUrl + "#headless"};
+#ifdef _WIN32
   JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim{};
   lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
   S.job = CreateJobObjectW(nullptr, nullptr);
   std::string err = "cannot create a job object";
-  if (S.job && SetInformationJobObject(S.job, JobObjectExtendedLimitInformation, &lim, sizeof lim))
-    S.hidden = spawn(S.browser, {L"--headless", L"--no-first-run", L"--no-default-browser-check", L"--user-data-dir=" + (S.dir / "agent-profile").wstring(),
-                                 fs::path(S.appUrl + "#headless").wstring()}, S.job, err);
+  if (S.job && SetInformationJobObject(S.job, JobObjectExtendedLimitInformation, &lim, sizeof lim)) S.hidden = spawn(S.browser, args, err, S.job);
+#else
+  std::string err;
+  S.hidden = spawn(S.browser, args, err);
+#endif
   if (S.hidden) { S.hiddenSeen = Clock::now(); return true; }
   stop_hidden(S);
   why = "No daylight app tab is open and the hidden instance did not start (" + err + "):" + ask + ".";
@@ -801,15 +949,28 @@ int main(int argc, char** argv) {
   std::string web;
   bool mcp = false;
   Server S;
+#ifdef _WIN32
   const wchar_t* local = _wgetenv(L"LOCALAPPDATA");   // wide: a user name outside the ANSI code page stays intact
   S.dir = fs::path(local ? local : L".") / "daylight_server";
+#else
+  const char* xdg = std::getenv("XDG_CACHE_HOME");
+  const char* home = std::getenv("HOME");
+  S.dir = (xdg && *xdg ? fs::path(xdg) : home && *home ? fs::path(home) / ".cache" : fs::path(".")) / "daylight_server";
+  // As PID 1 of a container a signal's default action is off: without a handler `podman stop` waits out its 10 s.
+  // ponytail: PID 1 does not reap the browser's orphaned helpers either (zombies, a pid each): run the container with
+  // --init, as the README says
+  std::signal(SIGTERM, [](int) { _exit(0); });
+#endif
+  if (const char* t = std::getenv("DAYLIGHT_MCP_TOKEN")) S.token = t;   // the environment, not a flag: argv shows in the process list
+  std::string filesRoot;
   for (int i = 1; i < argc; ++i) {
     const std::string f = argv[i];
     auto val = [&]() -> const char* { return i + 1 < argc ? argv[++i] : ""; };
     if (f == "--port") port = std::atoi(val());
     else if (f == "--web") web = val();
     else if (f == "--mcp") mcp = true;
-    else if (f == "--browser") S.browser = fs::path(val()).wstring();
+    else if (f == "--browser") S.browser = val();
+    else if (f == "--files-root") filesRoot = val();
     else if (f == "--app-url") S.appUrl = val();
     else if (f == "--cache") S.dir = val();
     else if (f == "--max-mb") maxMb = static_cast<size_t>(std::atoll(val()));
@@ -822,9 +983,16 @@ int main(int argc, char** argv) {
     else {
       std::fprintf(stderr, "usage: daylight_server [--port 8080] [--web DIR] [--cache DIR] [--max-mb 2048] [--mesh-cache-mb 2048]\n"
                            "                       [--client-jobs 2] [--max-queue 32] [--job-ttl-min 15] [--results-mb 1024] [--gpu-scenes 4]\n"
-                           "                       [--mcp] [--browser PATH] [--app-url URL]\n");
+                           "                       [--mcp] [--browser PATH] [--app-url URL] [--files-root DIR]\n"
+                           "environment: DAYLIGHT_MCP_TOKEN (remote agents: Authorization: Bearer <token> on /mcp and GET /reports),\n"
+                           "             DAYLIGHT_BACKEND=auto|optix|cuda (the core's ray tracing backend)\n");
       return 1;
     }
+  }
+  if (!filesRoot.empty()) {
+    std::error_code re;
+    S.filesRoot = fs::canonical(fs::u8path(filesRoot), re);
+    if (re || !fs::is_directory(S.filesRoot, re)) { std::fprintf(stderr, "error: --files-root %s is not a directory\n", filesRoot.c_str()); return 1; }
   }
   // A last word before the process ends on an exception nothing caught (the job worker and the handlers catch theirs).
   std::set_terminate([] {
@@ -872,14 +1040,21 @@ int main(int argc, char** argv) {
     catch (...) { text(res, 500, "error: internal\n"); }
   });
   // Agent routes (/mcp, /bridge/*, /files, /reports*, /session): 404 without --mcp, and only this machine may use them
-  // (agent.h local_request). This runs before a body is read and before the --web files.
+  // (agent.h local_request). With DAYLIGHT_MCP_TOKEN set, an agent elsewhere that sends the token may call POST /mcp and
+  // read the reports (GET /reports*): its calls go where a local agent's go (an app tab open on this machine, else the
+  // hidden instance; in a container only the hidden instance can be a tab), and /bridge, /files and /session stay this
+  // machine's. This runs before a body is read and before the --web files.
   svr.set_pre_routing_handler([&](const httplib::Request& req, httplib::Response& res) {
     const auto under = [&](std::string_view p) { return req.path.compare(0, p.size(), p) == 0 && (req.path.size() == p.size() || req.path[p.size()] == '/'); };
     if (!under("/mcp") && !under("/bridge") && !under("/files") && !under("/reports") && !under("/session")) return httplib::Server::HandlerResponse::Unhandled;
+    // GET /mcp too: an MCP client asks for an event stream first and takes the route's 405 as "none", a 403 as a failure
+    const bool remote = (((req.method == "POST" || req.method == "GET") && under("/mcp")) || (req.method == "GET" && under("/reports"))) &&
+                        bearer(req.get_header_value("Authorization"), S.token);
     if (!mcp) text(res, 404, "error: agent routes are off (start daylight_server with --mcp)\n");
-    else if (!local_request(req.remote_addr, req.headers, req.method == "POST" && (under("/mcp") || under("/bridge"))))
+    else if (!remote && !local_request(req.remote_addr, req.headers, req.method == "POST" && (under("/mcp") || under("/bridge"))))
       text(res, 403, "error: agent routes answer only on this machine (Host localhost, 127.0.0.1 or [::1]; same origin; no proxy; "
-                     "JSON bodies as Content-Type: application/json)\n");
+                     "JSON bodies as Content-Type: application/json), or to POST /mcp and GET /reports with the server's "
+                     "DAYLIGHT_MCP_TOKEN as Authorization: Bearer <token>\n");
     else return httplib::Server::HandlerResponse::Unhandled;
     return httplib::Server::HandlerResponse::Handled;
   });
@@ -890,7 +1065,7 @@ int main(int argc, char** argv) {
     const bool agents = mcp && local_request(req.remote_addr, req.headers, false);
     std::lock_guard<std::mutex> lock(S.jobsMu);
     purge(S);
-    json(res, 200, "{\"status\": \"ok\", \"gpu\": " + json_str(S.gpu) + ", \"queued\": " + std::to_string(S.queue.size()) +
+    json(res, 200, "{\"status\": \"ok\", \"gpu\": " + json_str(S.gpu) + ", \"backend\": " + json_str(S.backend) + ", \"queued\": " + std::to_string(S.queue.size()) +
                        ", \"running\": " + (S.running ? "true" : "false") + ", \"jobs_retained\": " + std::to_string(S.jobs.size()) +
                        ", \"agents\": " + (agents ? "true" : "false") + "}");
   });
@@ -1200,10 +1375,15 @@ int main(int argc, char** argv) {
   // Open by path: one file's bytes, or a folder's model files (recursive) for the tab to fetch one after another.
   svr.Get("/files", [&](const httplib::Request& req, httplib::Response& res) {
     const std::string arg = req.get_param_value("path");
-    if (!local_path(arg)) return text(res, 400, "error: path must be an absolute local path such as C:\\models\\house.usdz (no network or device paths)\n");
+    if (!local_path(arg))
+      return text(res, 400, "error: path must be an absolute local path such as C:\\models\\house.usdz or /data/house.usdz (no network or device paths)\n");
     const fs::path p = fs::u8path(arg);
     const size_t cap = maxMb << 20;
     std::error_code fe;
+    // --files-root: the file or folder itself, as it resolves (links followed), lies inside it; what a folder lists does
+    // too (below: no links are followed there)
+    if (!S.filesRoot.empty() && !inside(fs::weakly_canonical(p, fe), S.filesRoot))
+      return text(res, 403, "error: this server opens files under " + S.filesRoot.u8string() + " only (--files-root)\n");
     if (fs::is_regular_file(p, fe)) {
       // checked as the file it opens: a symlink, or an 8.3 short name such as SECRE~1.PNG, by its target's long name (a
       // mapped network drive resolves to its share, which serves as before)
@@ -1293,19 +1473,14 @@ int main(int argc, char** argv) {
     if (!write_file(page, csp + req.body)) return text(res, 500, "error: cannot write " + page.u8string() + "\n");
     const std::string url = file_url(page.u8string());   // ASCII: every other byte is percent-encoded
     std::string err;
-    const HANDLE p = spawn(S.browser, {L"--headless", L"--no-first-run", L"--no-default-browser-check", L"--no-pdf-header-footer", L"--virtual-time-budget=10000",
-                                       L"--user-data-dir=" + (S.dir / "pdf-profile").wstring(), L"--print-to-pdf=" + tmp.wstring(), std::wstring(url.begin(), url.end())},
-                           nullptr, err);
+    const Proc p = spawn(S.browser, {"--headless", "--no-first-run", "--no-default-browser-check", "--no-pdf-header-footer", "--virtual-time-budget=10000",
+                                     "--user-data-dir=" + (S.dir / "pdf-profile").u8string(), "--print-to-pdf=" + tmp.u8string(), url}, err);
     if (!p) return text(res, 500, "error: " + err + "\n");
-    // ponytail: TerminateProcess ends the browser process only; its helpers exit when their pipe to it closes (a job
-    // object, as for the hidden instance, if strays ever show)
-    DWORD code = 1;
-    if (WaitForSingleObject(p, 30000) == WAIT_OBJECT_0) GetExitCodeProcess(p, &code);
-    else { TerminateProcess(p, 1); WaitForSingleObject(p, 5000); err = "no PDF within 30 s"; }
-    CloseHandle(p);
+    const int code = finish(p, 30000);
     const std::string pdf = read_file(tmp);
     if (code != 0 || pdf.rfind("%PDF-", 0) != 0)
-      return text(res, 500, "error: the browser printed no PDF (" + (err.empty() ? "exit code " + std::to_string(code) : err) + "): " + fs::path(S.browser).u8string() + "\n");
+      return text(res, 500, "error: the browser printed no PDF (" + (code == -1 ? "no PDF within 30 s" : "exit code " + std::to_string(code)) + "): " +
+                                S.browser.u8string() + "\n");
     if (fs::rename(tmp, out, fe); fe) return text(res, 409, "error: " + out.u8string() + " is open in another program: close the PDF and generate again\n");
     std::string fonts, fallback;
     for (const std::string& f : pdf_fonts(pdf)) {
